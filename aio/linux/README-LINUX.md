@@ -22,11 +22,11 @@ distributions are untested; please report results.
 The build tools are pinned, hash-checked downloads (`aio/manifest/tools-linux.json`, about 1.7 GB,
 mostly LLVM), and devkitPro comes from the same pinned Docker Hub layer as on Windows (about 365 MB).
 
-## Use
+## Use (you may need to use chmod +x kartpadnx-builder first)
 
 ```
-aio/linux/kartpadnx-builder --check --bundle ~/KartPadNX-Builder.data --disc ~/RMCP01.wbfs
-aio/linux/kartpadnx-builder         --bundle ~/KartPadNX-Builder.data --disc ~/RMCP01.wbfs
+./kartpadnx-builder --check --bundle ~/KartPadNX-Builder.data --disc ~/RMCP01.wbfs
+./kartpadnx-builder         --bundle ~/KartPadNX-Builder.data --disc ~/RMCP01.wbfs
 ```
 
 `--check` lists what is missing. The first build takes 30 to 60 minutes. Then copy everything in
