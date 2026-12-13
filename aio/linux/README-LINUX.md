@@ -43,6 +43,40 @@ aio/linux/kartpadnx-builder         --bundle ~/KartPadNX-Builder.data --disc ~/R
 Builds resume: after an error or Ctrl-C, run the same command again. Logs are in `<data>/logs`.
 When Retro Rewind updates, build again and copy the whole `KartPadNX-SD` folder over again.
 
+## Graphical window
+
+```
+aio/linux/kartpadnx-gui
+```
+
+A small window around the same builder: choose the disc image, the toolkit (`KartPadNX-Builder.data`,
+or the `KartPadNX-Builder.zip` it comes in, which is unpacked for you) and the output folder, then press
+**Build**. It shows the current step and progress, and the full log; **Check system** runs `--check`;
+**Cancel** stops the build and everything it started. It offers the same options as the builder
+(the Advanced panel follows what `kpnx_aio.py --help` lists), and remembers your choices in
+`~/.config/kartpadnx-builder/gui.json`.
+
+It needs Python 3.9+ with Tk and nothing else from pip (`sudo dnf install python3-tkinter`, or
+`sudo apt install python3-tk`); the builder itself still needs Python 3.14 or the `zstd` program.
+`kartpadnx-gui --selftest` checks what is missing, without a display.
+
+## AppImage
+
+`aio/linux/appimage/build-appimage.sh` builds `KartPad-NX-Builder-x86_64.AppImage` from your checkout: the
+window, the builder and its own Python 3.14 (with Tk and zstd) in one file, so nothing has to be installed
+to run it. The two downloads it needs (a Python AppImage and appimagetool) are pinned by SHA-256.
+
+```
+aio/linux/appimage/build-appimage.sh                          # builds aio/linux/appimage/out/KartPad-NX-Builder-x86_64.AppImage
+./KartPad-NX-Builder-x86_64.AppImage                          # the window
+./KartPad-NX-Builder-x86_64.AppImage --selftest               # what is missing, if something does not work
+./KartPad-NX-Builder-x86_64.AppImage --cli --check --bundle KartPadNX-Builder.data   # the command-line builder
+```
+
+An AppImage needs FUSE 2 (`fuse-libs` on Fedora, `libfuse2` on Debian/Ubuntu); without it, run it with
+`APPIMAGE_EXTRACT_AND_RUN=1`. The build and window tests are `aio/linux/tests/test_gui_logic.py` and
+`xvfb-run python3 aio/linux/tests/test_gui_window.py`.
+
 ## What differs from Windows
 
 - devkitPro's own Linux host programs are used: the `aarch64-none-elf-g++` driver links with GNU ld,

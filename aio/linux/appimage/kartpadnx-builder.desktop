@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=KartPad-NX Builder
+Comment=Build the KartPad-NX SD card files from your own Mario Kart Wii disc
+Exec=AppRun
+Icon=kartpadnx-builder
+Categories=Utility;
+Terminal=false

@@ -1,0 +1,26 @@
+#!/bin/bash
+# AppRun for the KartPad-NX Builder AppImage.
+#   ./KartPad-NX-Builder-x86_64.AppImage              the window
+#   ./KartPad-NX-Builder-x86_64.AppImage --selftest   checks Python, Tk, the builder, zstd
+#   ./KartPad-NX-Builder-x86_64.AppImage --cli ARGS   the command-line builder (kpnx_aio.py ARGS)
+here="$(dirname "$(readlink -f "$0")")"
+export APPDIR="${APPDIR:-$here}"
+export TCL_LIBRARY="$APPDIR/usr/share/tcltk/tcl8.6"
+export TK_LIBRARY="$APPDIR/usr/share/tcltk/tk8.6"
+export TKPATH="$TK_LIBRARY"
+export SSL_CERT_FILE="$APPDIR/opt/_internal/certs.pem"
+export PYTHONNOUSERSITE=1
+unset PYTHONHOME PYTHONPATH
+
+py=""
+for c in "$APPDIR"/opt/python3.[0-9]*/bin/python3.[0-9]*; do
+  [ -x "$c" ] && py="$c" && break
+done
+[ -n "$py" ] || { echo "KartPad-NX Builder: no Python found inside the AppImage" >&2; exit 1; }
+
+app="$APPDIR/opt/kartpadnx"
+if [ "${1:-}" = "--cli" ]; then
+  shift
+  exec "$py" -s "$app/aio/pipeline/kpnx_aio.py" "$@"
+fi
+exec "$py" -s "$app/aio/linux/kartpadnx-gui" "$@"

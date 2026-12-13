@@ -1,0 +1,699 @@
+#!/usr/bin/env python3
+"""KartPad-NX Builder for Linux: a small graphical front end for aio/pipeline/kpnx_aio.py.
+
+Pick your Mario Kart Wii disc image (PAL, RMCP01, revision 0) and the toolkit, choose an output
+folder, press Build. The window runs the same builder as the command line (kartpadnx-builder) and
+shows its progress. It needs only Python 3.9+ with Tk (Fedora: `sudo dnf install python3-tkinter`,
+Debian/Ubuntu: `sudo apt install python3-tk`) and no other Python packages.
+
+Everything that is not user interface (building the command line, recognising the toolkit file,
+reading the builder's progress lines, running and cancelling the process) is in plain functions and
+classes at the top, so it can be tested without a display.
+
+The window reads the builder's ordinary text output ("=== stage ===" lines, "  download X: 40%"
+steps, "Done in N min: SD card files in DIR", "ERROR: ..."). Which options it offers depends on
+what the builder says it supports (--help), so it keeps working when the builder changes.
+"""
+import collections
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+APP_NAME = 'KartPad-NX Builder'
+HERE = Path(__file__).resolve().parent                      # .../aio/linux
+AIO = HERE.parent                                           # .../aio
+PIPELINE = Path(os.environ.get('KPNX_GUI_PIPELINE') or AIO / 'pipeline' / 'kpnx_aio.py')
+CONFIG_FILE = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'kartpadnx-builder' / 'gui.json'
+DEFAULT_DATA = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'kartpadnx-builder'
+DEFAULT_OUT = Path.home() / 'KartPadNX-SD'
+MAX_LOG_LINES = 6000
+
+DEFAULTS = {
+    'disc': '', 'toolkit': '', 'out': str(DEFAULT_OUT), 'data': str(DEFAULT_DATA),
+    'rr': True, 'link': 'auto', 'jobs': 0, 'download_tools': False, 'nro_only': False,
+    'keep_downloads': False,
+}
+
+
+# ------------------------------------------------------------------ no user interface here ---
+
+def classify_toolkit(path):
+    """What a chosen toolkit file is: 'bundle' (KartPadNX-Builder.data), 'toolkit' (a toolkit zip)
+    or 'release' (the Windows release zip that contains the .data). Raises ValueError otherwise."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError('The toolkit file does not exist.')
+    try:
+        with zipfile.ZipFile(p) as z:
+            names = z.namelist()
+    except zipfile.BadZipFile:
+        raise ValueError('The toolkit file is not a zip archive. Use KartPadNX-Builder.data (or the '
+                         'release zip it comes in).') from None
+    base = {n.rsplit('/', 1)[-1] for n in names if not n.endswith('/')}
+    if 'bundle.json' in names:
+        return 'bundle'
+    if 'aio-toolkit.json' in base:
+        return 'toolkit'
+    if any(n.endswith('.data') for n in names):
+        return 'release'
+    raise ValueError('That zip does not contain a KartPad-NX toolkit (no bundle.json, aio-toolkit.json '
+                     'or .data file in it).')
+
+
+def extract_data_from_release(zip_path, dest_dir, progress=None):
+    """Unpack KartPadNX-Builder.data from the Windows release zip; returns its path. An earlier
+    extraction of the same size is reused."""
+    with zipfile.ZipFile(zip_path) as z:
+        member = next((i for i in z.infolist() if i.filename.endswith('.data') and not i.is_dir()), None)
+        if member is None:
+            raise ValueError('No .data file in the release zip.')
+        dest_dir = Path(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        out = dest_dir / Path(member.filename).name
+        if out.is_file() and out.stat().st_size == member.file_size:
+            return out
+        part = out.with_suffix('.part')
+        done = 0
+        with z.open(member) as src, open(part, 'wb') as dst:
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                dst.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done, member.file_size)
+        os.replace(part, out)
+        return out
+
+
+_FLAG_RE = re.compile(r'(?<![\w-])(--[a-z][a-z0-9-]*)')
+_FALLBACK_FLAGS = frozenset({'--disc', '--out', '--data', '--bundle', '--toolkit', '--no-rr', '--jobs', '--check'})
+
+
+def supported_flags(python=None):
+    """The options the builder accepts, read from its --help (a safe minimum if that fails)."""
+    try:
+        r = subprocess.run([python or sys.executable, str(PIPELINE), '--help'], capture_output=True,
+                           text=True, timeout=60)
+        flags = frozenset(_FLAG_RE.findall(r.stdout))
+        return flags if '--disc' in flags else _FALLBACK_FLAGS
+    except (OSError, subprocess.SubprocessError):
+        return _FALLBACK_FLAGS
+
+
+def build_command(s, toolkit_flag, toolkit_path, supported=None, python=None, check=False):
+    """The builder's command line for the settings dict `s`. toolkit_flag is '--bundle' or
+    '--toolkit'. Optional settings are only passed if the builder supports them."""
+    sup = _FALLBACK_FLAGS if supported is None else supported
+    cmd = [python or sys.executable, str(PIPELINE)]
+    if check:
+        cmd.append('--check')
+    if s.get('disc'):
+        cmd += ['--disc', str(s['disc'])]
+    if toolkit_path:
+        cmd += [toolkit_flag, str(toolkit_path)]
+    if s.get('out'):
+        cmd += ['--out', str(s['out'])]
+    if s.get('data'):
+        cmd += ['--data', str(s['data'])]
+    if not s.get('rr', True) and '--no-rr' in sup:
+        cmd.append('--no-rr')
+    if s.get('link') in ('gnu', 'lld') and '--link' in sup:
+        cmd += ['--link', s['link']]
+    jobs = int(s.get('jobs') or 0)
+    if jobs > 0 and '--jobs' in sup:
+        cmd += ['--jobs', str(jobs)]
+    if s.get('download_tools') and '--download-tools' in sup:
+        cmd.append('--download-tools')
+    if s.get('nro_only') and not check and '--nro-only' in sup:
+        cmd.append('--nro-only')
+    if s.get('keep_downloads') and not check and '--keep-downloads' in sup:
+        cmd.append('--keep-downloads')
+    return cmd
+
+
+_STAGE_RE = re.compile(r'^=== (.+) ===$')
+_PROGRESS_RE = re.compile(r'^ {2}(\w+) (.+?): (\d{1,3})%(?:\s.*)?$')
+_DONE_RE = re.compile(r'^Done in (\d+) min: SD card files in (.+)$')
+_ERROR_RE = re.compile(r'^ERROR: (.+)$')
+
+
+def parse_line(line):
+    """Classifies one line of the builder's output: ('stage', title), ('progress', (kind, item, pct)),
+    ('done', output_dir), ('error', message), ('rr', text) for Retro Rewind notes, or ('log', text)."""
+    text = line.rstrip('\r\n')
+    m = _STAGE_RE.match(text.strip())
+    if m:
+        return 'stage', m.group(1)
+    m = _PROGRESS_RE.match(text)
+    if m:
+        return 'progress', (m.group(1), m.group(2), min(100, int(m.group(3))))
+    m = _DONE_RE.match(text.strip())
+    if m:
+        return 'done', m.group(2).strip()
+    m = _ERROR_RE.match(text.strip())
+    if m:
+        return 'error', m.group(1).strip()
+    if text.startswith('Retro Rewind'):
+        return 'rr', text
+    return 'log', text
+
+
+def describe_progress(kind, item, pct):
+    """The text shown under the progress bar for a progress step."""
+    verbs = {'download': 'Downloading', 'extract': 'Unpacking', 'compile': 'Compiling', 'pack': 'Packing'}
+    return f'{verbs.get(kind, kind.capitalize())} {item}: {pct}%'
+
+
+class Job:
+    """Runs a command in its own process group, passing its output lines to a queue as
+    ('line', text) and, at the end, ('exit', returncode). cancel() stops the whole group."""
+
+    def __init__(self, cmd, out_queue, env=None):
+        self.cmd, self.q, self.env = cmd, out_queue, env
+        self.proc = None
+        self.cancelled = False
+
+    def start(self):
+        env = dict(os.environ if self.env is None else self.env)
+        env.setdefault('PYTHONUNBUFFERED', '1')
+        env['PYTHONIOENCODING'] = 'utf-8'
+        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     encoding='utf-8', errors='replace', bufsize=1, env=env,
+                                     start_new_session=True)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                self.q.put(('line', line))
+        finally:
+            self.q.put(('exit', self.proc.wait()))
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def cancel(self):
+        """SIGTERM to the process group, SIGKILL after five seconds if it is still there."""
+        self.cancelled = True
+        if not self.running():
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+
+        def reaper():
+            for _ in range(50):
+                if not self.running():
+                    return
+                time.sleep(0.1)
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        threading.Thread(target=reaper, daemon=True).start()
+
+
+def output_warning(out):
+    """None, or the question to ask when the output folder already holds other things (a folder
+    from an earlier KartPad-NX build, an empty one or one that does not exist yet are fine)."""
+    p = Path(out).expanduser()
+    if not p.is_dir():
+        return None
+    try:
+        names = [c.name for c in p.iterdir()]
+    except OSError:
+        return None
+    if not names or (p / 'switch' / 'kartpad').exists():
+        return None
+    return (f'The output folder is not empty ({len(names)} items):\n{p}\n\nThe build adds a "switch" folder '
+            'and more to it. An empty or new folder is cleaner and easier to copy to the SD card.\n\n'
+            'Use it anyway?')
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        saved = json.loads(CONFIG_FILE.read_text(encoding='utf-8'))
+        s.update({k: saved[k] for k in DEFAULTS if k in saved})
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def save_settings(s):
+    try:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps({k: s.get(k) for k in DEFAULTS}, indent=2), encoding='utf-8')
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------------------------- the window ---
+
+def make_app_class():
+    """Imports Tk and returns the window class (kept out of module level so the logic above
+    can be used and tested without Tk)."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+    except ImportError:
+        sys.exit('Tk is not installed for this Python.\n'
+                 '  Fedora:         sudo dnf install python3-tkinter\n'
+                 '  Debian/Ubuntu:  sudo apt install python3-tk\n'
+                 '  Arch:           sudo pacman -S tk')
+    if not PIPELINE.is_file():
+        sys.exit(f'Cannot find the builder at {PIPELINE}. Run this from a KartPadNX checkout.')
+
+    class App(tk.Tk):
+        def __init__(self):
+            super().__init__()
+            self.title(APP_NAME)
+            self.minsize(720, 640)
+            self.q = queue.Queue()
+            self.job = None
+            self.supported = supported_flags()
+            self.error_text = ''
+            self.tail = collections.deque(maxlen=6)     # the last lines of output, for crash messages
+            self.mode = None              # 'build' or 'check'
+            self.saw_done = self.saw_error = False
+            self.output_dir = None
+            s = load_settings()
+            self.v = {
+                'disc': tk.StringVar(value=s['disc']), 'toolkit': tk.StringVar(value=s['toolkit']),
+                'out': tk.StringVar(value=s['out']), 'data': tk.StringVar(value=s['data']),
+                'rr': tk.BooleanVar(value=bool(s['rr'])), 'link': tk.StringVar(value=s['link']),
+                'jobs': tk.IntVar(value=int(s['jobs'] or 0)),
+                'download_tools': tk.BooleanVar(value=bool(s['download_tools'])),
+                'nro_only': tk.BooleanVar(value=bool(s['nro_only'])),
+                'keep_downloads': tk.BooleanVar(value=bool(s['keep_downloads'])),
+            }
+            self._style()
+            self._layout()
+            self.protocol('WM_DELETE_WINDOW', self.on_close)
+            self.after(100, self.poll)
+
+        # -- construction ---------------------------------------------------------------
+        def _style(self):
+            st = ttk.Style(self)
+            if 'clam' in st.theme_names():
+                st.theme_use('clam')
+            st.configure('Title.TLabel', font=('TkDefaultFont', 15, 'bold'))
+            st.configure('Hint.TLabel', foreground='#555555')
+            st.configure('Ok.TLabel', foreground='#1a7f37', font=('TkDefaultFont', 10, 'bold'))
+            st.configure('Bad.TLabel', foreground='#c62828', font=('TkDefaultFont', 10, 'bold'))
+            st.configure('Stage.TLabel', font=('TkDefaultFont', 10, 'bold'))
+            st.configure('Horizontal.TProgressbar', troughcolor='#cfcfcf', background='#2f6fca',
+                         lightcolor='#2f6fca', darkcolor='#2f6fca', bordercolor='#9a9a9a')
+
+        def _row(self, parent, r, label, var, browse, hint=None):
+            ttk.Label(parent, text=label).grid(row=r, column=0, sticky='w', padx=(0, 8), pady=(6, 0))
+            ttk.Entry(parent, textvariable=var).grid(row=r, column=1, sticky='ew', pady=(6, 0))
+            ttk.Button(parent, text='Browse…', command=browse).grid(row=r, column=2, padx=(8, 0), pady=(6, 0))
+            if hint:
+                ttk.Label(parent, text=hint, style='Hint.TLabel', wraplength=560).grid(
+                    row=r + 1, column=1, sticky='w')
+
+        def _layout(self):
+            pad = {'padx': 14}
+            root = ttk.Frame(self)
+            root.pack(fill='both', expand=True)
+            ttk.Label(root, text=APP_NAME, style='Title.TLabel').pack(anchor='w', pady=(12, 0), **pad)
+            ttk.Label(root, style='Hint.TLabel', wraplength=680, text=(
+                'Builds the KartPad-NX files for your Switch SD card from your own Mario Kart Wii disc '
+                'image (PAL, RMCP01, revision 0). Nothing is uploaded; the disc stays on this computer.')
+            ).pack(anchor='w', pady=(0, 6), **pad)
+
+            files = ttk.LabelFrame(root, text='Files')
+            files.pack(fill='x', pady=6, **pad)
+            files.columnconfigure(1, weight=1)
+            self._row(files, 0, 'Disc image', self.v['disc'], self.pick_disc,
+                      'ISO, WBFS, RVZ, WIA, CISO or GCZ.')
+            self._row(files, 2, 'Toolkit', self.v['toolkit'], self.pick_toolkit,
+                      'KartPadNX-Builder.data, or the Windows release zip (KartPadNX-Builder.zip) it comes in.')
+            self._row(files, 4, 'Output folder', self.v['out'], self.pick_out,
+                      'Copy everything in it to the root of your SD card when the build is done.')
+            ttk.Frame(files, height=6).grid(row=6)
+
+            opts = ttk.LabelFrame(root, text='Options')
+            opts.pack(fill='x', pady=6, **pad)
+            ttk.Checkbutton(opts, variable=self.v['rr'], text=(
+                'Also build Retro Rewind (custom tracks and Retro WFC online)')).pack(anchor='w', padx=8, pady=(6, 0))
+            adv_row = ttk.Frame(opts)
+            adv_row.pack(fill='x', padx=8, pady=(2, 6))
+            self.adv_btn = ttk.Button(adv_row, text='Advanced ▸', command=self.toggle_adv)
+            self.adv_btn.pack(side='left')
+            self.adv = ttk.Frame(opts)
+            sup, r = self.supported, 0
+            ttk.Label(self.adv, text='Work folder').grid(row=r, column=0, sticky='w', padx=(8, 8))
+            ttk.Entry(self.adv, textvariable=self.v['data'], width=48).grid(row=r, column=1, sticky='ew')
+            ttk.Button(self.adv, text='Browse…', command=self.pick_data).grid(row=r, column=2, padx=8)
+            if '--link' in sup:
+                r += 1
+                ttk.Label(self.adv, text='Linker').grid(row=r, column=0, sticky='w', padx=(8, 8), pady=(6, 0))
+                ttk.Combobox(self.adv, textvariable=self.v['link'], values=('auto', 'gnu', 'lld'),
+                             state='readonly', width=8).grid(row=r, column=1, sticky='w', pady=(6, 0))
+            if '--jobs' in sup:
+                r += 1
+                ttk.Label(self.adv, text='Parallel jobs (0 = automatic)').grid(
+                    row=r, column=0, sticky='w', padx=(8, 8), pady=(6, 0))
+                ttk.Spinbox(self.adv, from_=0, to=64, textvariable=self.v['jobs'], width=6).grid(
+                    row=r, column=1, sticky='w', pady=(6, 0))
+            for flag, key, label in (
+                    ('--download-tools', 'download_tools',
+                     'Use the pinned downloads, not cmake/ninja/dotnet/LLVM from this system'),
+                    ('--keep-downloads', 'keep_downloads', 'Keep the downloaded files after the build'),
+                    ('--nro-only', 'nro_only', 'Only build the launcher (skip copying the game files)')):
+                if flag in sup:
+                    r += 1
+                    ttk.Checkbutton(self.adv, variable=self.v[key], text=label).grid(
+                        row=r, column=0, columnspan=3, sticky='w', padx=8, pady=(4, 0))
+            ttk.Frame(self.adv, height=6).grid(row=r + 1)
+            self.adv.columnconfigure(1, weight=1)
+            self.adv_open = False
+
+            btns = ttk.Frame(root)
+            btns.pack(fill='x', pady=(6, 0), **pad)
+            self.b_build = ttk.Button(btns, text='Build', command=self.start_build)
+            self.b_build.pack(side='left')
+            self.b_cancel = ttk.Button(btns, text='Cancel', command=self.cancel, state='disabled')
+            self.b_cancel.pack(side='left', padx=6)
+            self.b_check = ttk.Button(btns, text='Check system', command=self.start_check)
+            self.b_check.pack(side='left')
+            self.b_open = ttk.Button(btns, text='Open output folder', command=self.open_output, state='disabled')
+            self.b_open.pack(side='right')
+
+            prog = ttk.Frame(root)
+            prog.pack(fill='x', pady=(10, 0), **pad)
+            self.stage_var = tk.StringVar(value='Ready.')
+            self.status = ttk.Label(prog, textvariable=self.stage_var, style='Stage.TLabel')
+            self.status.pack(anchor='w')
+            self.bar = ttk.Progressbar(prog, mode='determinate', maximum=100)
+            self.bar.pack(fill='x', pady=(4, 0))
+            self.detail_var = tk.StringVar(value='')
+            ttk.Label(prog, textvariable=self.detail_var, style='Hint.TLabel').pack(anchor='w')
+            self.rr_var = tk.StringVar(value='')
+            ttk.Label(prog, textvariable=self.rr_var, style='Hint.TLabel').pack(anchor='w')
+
+            logf = ttk.LabelFrame(root, text='Log')
+            logf.pack(fill='both', expand=True, pady=(8, 12), **pad)
+            self.log = tk.Text(logf, height=10, wrap='word', state='disabled', font=('TkFixedFont', 9),
+                               background='#fafafa', borderwidth=0)
+            sb = ttk.Scrollbar(logf, command=self.log.yview)
+            self.log.configure(yscrollcommand=sb.set)
+            sb.pack(side='right', fill='y')
+            self.log.pack(side='left', fill='both', expand=True)
+            ttk.Button(root, text='Copy log', command=self.copy_log).pack(anchor='e', padx=14, pady=(0, 10))
+
+        # -- small actions --------------------------------------------------------------
+        def toggle_adv(self):
+            self.adv_open = not self.adv_open
+            if self.adv_open:
+                self.adv.pack(fill='x', pady=(0, 4))
+                self.adv_btn.configure(text='Advanced ▾')
+            else:
+                self.adv.pack_forget()
+                self.adv_btn.configure(text='Advanced ▸')
+
+        def pick_disc(self):
+            p = filedialog.askopenfilename(title='Choose your Mario Kart Wii disc image', filetypes=[
+                ('Disc images', '*.iso *.wbfs *.rvz *.wia *.ciso *.gcz'), ('All files', '*')])
+            if p:
+                self.v['disc'].set(p)
+
+        def pick_toolkit(self):
+            p = filedialog.askopenfilename(title='Choose KartPadNX-Builder.data or the release zip', filetypes=[
+                ('Toolkit', '*.data *.zip'), ('All files', '*')])
+            if p:
+                self.v['toolkit'].set(p)
+
+        def pick_out(self):
+            p = filedialog.askdirectory(title='Choose the output folder', mustexist=False)
+            if p:
+                self.v['out'].set(p)
+
+        def pick_data(self):
+            p = filedialog.askdirectory(title='Choose the work folder (about 15 GB are needed)', mustexist=False)
+            if p:
+                self.v['data'].set(p)
+
+        def settings(self):
+            return {k: var.get() for k, var in self.v.items()}
+
+        def copy_log(self):
+            self.clipboard_clear()
+            self.clipboard_append(self.log.get('1.0', 'end'))
+
+        def open_output(self):
+            if self.output_dir:
+                try:
+                    subprocess.Popen(['xdg-open', str(self.output_dir)], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                except OSError:
+                    messagebox.showinfo(APP_NAME, f'The files are in:\n{self.output_dir}')
+
+        def log_add(self, text):
+            self.log.configure(state='normal')
+            self.log.insert('end', text.rstrip('\n') + '\n')
+            lines = int(self.log.index('end-1c').split('.')[0])
+            if lines > MAX_LOG_LINES:
+                self.log.delete('1.0', f'{lines - MAX_LOG_LINES}.0')
+            self.log.configure(state='disabled')
+            self.log.see('end')
+
+        def set_busy(self, busy):
+            self.b_build.configure(state='disabled' if busy else 'normal')
+            self.b_check.configure(state='disabled' if busy else 'normal')
+            self.b_cancel.configure(state='normal' if busy else 'disabled')
+
+        # -- validation and starting ----------------------------------------------------
+        def validate(self, need_disc=True):
+            s = self.settings()
+            if need_disc and not (s['disc'] and Path(s['disc']).is_file()):
+                raise ValueError('Choose your disc image first (a file that exists).')
+            if not s['toolkit']:
+                raise ValueError('Choose the toolkit file (KartPadNX-Builder.data or the release zip).')
+            kind = classify_toolkit(s['toolkit'])
+            if need_disc:
+                if not str(s['out']).strip() or not str(s['data']).strip():
+                    raise ValueError('Choose an output folder and a work folder.')
+                out, data = Path(s['out']).expanduser().resolve(), Path(s['data']).expanduser().resolve()
+                if out == data or data in out.parents or out in data.parents:
+                    raise ValueError('The output folder and the work folder must be separate folders.')
+            return s, kind
+
+        def reset_progress(self):
+            self.bar.stop()
+            self.bar.configure(mode='determinate', value=0)
+            self.stage_var.set('Starting…')
+            self.detail_var.set('')
+            self.rr_var.set('')
+            self.status.configure(style='Stage.TLabel')
+            self.saw_done = self.saw_error = False
+            self.error_text = ''
+            self.tail.clear()
+            self.b_open.configure(state='disabled')
+
+        def start_build(self):
+            try:
+                s, kind = self.validate()
+            except (ValueError, OSError) as e:
+                messagebox.showerror(APP_NAME, str(e))
+                return
+            warning = output_warning(s['out'])
+            if warning and not messagebox.askyesno(APP_NAME, warning):
+                return
+            save_settings(s)
+            self.mode = 'build'
+            self.reset_progress()
+            self.set_busy(True)
+            threading.Thread(target=self._prepare_and_run, args=(s, kind), daemon=True).start()
+
+        def _prepare_and_run(self, s, kind):
+            """Off the interface thread: unpack the .data from a release zip if needed, then start."""
+            try:
+                path = s['toolkit']
+                if kind == 'release':
+                    self.q.put(('stage', 'Unpacking the toolkit from the release zip…'))
+                    path = str(extract_data_from_release(
+                        path, Path(s['data']).expanduser() / 'toolkit-source',
+                        lambda d, t: self.q.put(('progress', ('extract', 'toolkit', int(d * 100 / max(t, 1)))))))
+                flag = '--toolkit' if kind == 'toolkit' else '--bundle'
+                self.q.put(('stage', 'Starting the builder…'))
+                self.job = Job(build_command(s, flag, path, self.supported), self.q)
+                self.log_q(f'$ {" ".join(self.job.cmd)}')
+                self.job.start()
+            except Exception as e:          # noqa: BLE001 - shown to the user
+                self.q.put(('line', f'ERROR: {e}\n'))
+                self.q.put(('error', str(e)))
+                self.q.put(('exit', 1))
+
+        def log_q(self, text):
+            self.q.put(('line', text + '\n'))
+
+        def start_check(self):
+            try:
+                s, kind = self.validate(need_disc=False)
+            except (ValueError, OSError) as e:
+                if 'toolkit' in str(e).lower() and not self.v['toolkit'].get():
+                    s, kind = self.settings(), None       # a check without a toolkit is fine
+                else:
+                    messagebox.showerror(APP_NAME, str(e))
+                    return
+            self.mode = 'check'
+            self.reset_progress()
+            self.stage_var.set('Checking this system…')
+            self.set_busy(True)
+            flag = '--toolkit' if kind == 'toolkit' else '--bundle'
+            path = s['toolkit'] if kind else None       # the check only tests that the file exists
+            self.job = Job(build_command(s, flag, path, self.supported, check=True), self.q)
+            self.log_q(f'$ {" ".join(self.job.cmd)}')
+            self.job.start()
+
+        def cancel(self):
+            if self.job and self.job.running():
+                if messagebox.askyesno(APP_NAME, 'Stop the build? You can start it again later; finished '
+                                                 'steps are kept.'):
+                    self.job.cancel()
+                    self.stage_var.set('Cancelling…')
+
+        # -- events from the builder ----------------------------------------------------
+        def handle(self, kind, payload):
+            """One classified line from the builder (see parse_line)."""
+            if kind == 'stage':
+                self.stage_var.set(payload)
+                self.bar.stop()
+                self.bar.configure(mode='indeterminate')
+                self.bar.start(12)
+                self.detail_var.set('')
+            elif kind == 'progress':
+                what, item, pct = payload
+                self.detail_var.set(describe_progress(what, item, pct))
+                self.bar.stop()
+                self.bar.configure(mode='determinate', value=pct)
+            elif kind == 'rr':
+                self.rr_var.set(payload[:110])
+            elif kind == 'done':
+                self.saw_done = True
+                self.output_dir = payload
+            elif kind == 'error':
+                self.saw_error = True
+                self.error_text = payload
+
+        def finished(self, code):
+            self.bar.stop()
+            self.set_busy(False)
+            cancelled = self.job is not None and self.job.cancelled
+            if self.mode == 'check':
+                self.bar.configure(mode='determinate', value=0)
+                self.stage_var.set('Check finished (see the log).' if code in (0, 1) else f'Check failed (exit {code}).')
+                return
+            if cancelled:
+                self.bar.configure(mode='determinate', value=0)
+                self.stage_var.set('Cancelled.')
+            elif code == 0 and self.saw_done:
+                self.bar.configure(mode='determinate', value=100)
+                self.stage_var.set('Done: the SD card files are ready.')
+                self.status.configure(style='Ok.TLabel')
+                self.detail_var.set(str(self.output_dir or ''))
+                self.b_open.configure(state='normal')
+                messagebox.showinfo(APP_NAME, 'The build finished.\n\nCopy everything in this folder to the '
+                                              f'root of your SD card:\n{self.output_dir}')
+            else:
+                self.bar.configure(mode='determinate', value=0)
+                self.status.configure(style='Bad.TLabel')
+                msg = self.error_text if self.saw_error else f'The builder stopped (exit code {code}).'
+                if not self.saw_error and self.tail:
+                    msg += f'\n\nLast message: {self.tail[-1][:300]}'
+                self.stage_var.set('Failed.')
+                self.detail_var.set(msg)
+                messagebox.showerror(APP_NAME, f'{msg}\n\nThe log shows the details. Press Build to try '
+                                               'again; finished steps are kept.')
+
+        def poll(self):
+            try:
+                while True:
+                    kind, payload = self.q.get_nowait()
+                    if kind == 'line':
+                        k, val = parse_line(payload)
+                        if k == 'progress':
+                            self.handle(k, val)
+                            self.log_add('  %s %s: %d%%' % val)
+                        else:
+                            self.handle(k, val)
+                            if isinstance(val, str) and val.strip():
+                                self.log_add(payload.rstrip() if k in ('log', 'rr', 'error', 'done') else payload)
+                                if k == 'log':
+                                    self.tail.append(val.strip())
+                    elif kind == 'exit':
+                        self.finished(payload)
+                    else:                                   # 'stage', 'progress', 'error' from this window
+                        self.handle(kind, payload)
+            except queue.Empty:
+                pass
+            self.after(100, self.poll)
+
+        def on_close(self):
+            if self.job and self.job.running():
+                if not messagebox.askyesno(APP_NAME, 'A build is running. Stop it and quit?'):
+                    return
+                self.job.cancel()
+            save_settings(self.settings())
+            self.destroy()
+
+    return App
+
+
+def selftest():
+    """--selftest: checks that everything the window needs is here. No display needed."""
+    bad = []
+    print(f'{APP_NAME}: self test')
+    print(f'  Python {sys.version.split()[0]} ({sys.executable})')
+    try:
+        import tkinter
+        print(f'  Tk {tkinter.TkVersion}: ok')
+    except ImportError as e:
+        print(f'  Tk: MISSING ({e})')
+        bad.append('tk')
+    print(f'  builder {PIPELINE}: ' + ('ok' if PIPELINE.is_file() else 'MISSING'))
+    if not PIPELINE.is_file():
+        bad.append('builder')
+    scripts = sorted((AIO.parent / 'builder').glob('*.sh'))
+    print(f'  builder/*.sh: {len(scripts)} found' + ('' if scripts else '  (needed for the link step; run from a KartPadNX checkout)'))
+    if PIPELINE.is_file():
+        r = subprocess.run([sys.executable, str(PIPELINE), '--help'], capture_output=True, text=True)
+        print('  builder starts: ' + ('ok' if r.returncode == 0 else f'FAILED\n{r.stderr[-400:]}'))
+        if r.returncode != 0:
+            bad.append('builder start')
+        else:       # the builder knows best what it needs (zstd, ...); only toolkit/disc are up to the user
+            c = subprocess.run([sys.executable, str(PIPELINE), '--check'], capture_output=True, text=True)
+            for line in c.stdout.splitlines():
+                if line.strip() and not line.startswith(('KartPad', 'Nothing', 'Blockers')):
+                    print('  ' + line.strip())
+            m = re.search(r'^Blockers: (.+)$', c.stdout, re.M)
+            for name in (m.group(1).split(', ') if m else []):
+                if name not in ('toolkit', 'disc'):
+                    bad.append(name)
+    print('Problems: ' + ', '.join(bad) if bad else 'All good.')
+    return 1 if bad else 0
+
+
+def main():
+    if '--selftest' in sys.argv[1:]:
+        sys.exit(selftest())
+    make_app_class()().mainloop()
+
+
+if __name__ == '__main__':
+    main()

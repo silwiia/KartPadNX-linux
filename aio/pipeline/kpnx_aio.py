@@ -1077,6 +1077,35 @@ def cmake_configure_cmd(run, profile, bdir, tr):
     return cmd
 
 
+def sync_builder_scripts(ws, src_dir=None):
+    """Linux: the toolkit carries the builder/*.py of the release it was made from, while this
+    checkout's pipeline may run newer passes (TRANSFORM_PASSES). Copy every builder script the
+    toolkit lacks from this checkout, never replacing one it has, and say clearly if a pass is
+    missing in both. Returns the names it added."""
+    src = Path(src_dir) if src_dir else HERE.parent.parent / 'builder'
+    dest = Path(ws) / 'builder'
+    added, differ = [], []
+    if src.is_dir():
+        dest.mkdir(parents=True, exist_ok=True)
+        for s in sorted(src.glob('*.py')) + sorted(src.glob('*.sh')):
+            d = dest / s.name
+            if not d.exists():
+                shutil.copyfile(s, d)
+                added.append(s.name)
+            elif d.read_bytes() != s.read_bytes():
+                differ.append(s.name)
+    if added:
+        log('builder scripts the toolkit lacks, taken from this checkout: ' + ', '.join(added))
+    if differ:
+        log(f'note: {len(differ)} builder script(s) in the toolkit differ from this checkout\'s (the toolkit\'s are used): '
+            + ', '.join(differ[:6]) + (' ...' if len(differ) > 6 else ''))
+    missing = [n for n in TRANSFORM_PASSES if not (dest / f'{n}.py').is_file()]
+    if missing:
+        raise Failure('the toolkit and this checkout both lack builder/' + ', builder/'.join(m + '.py' for m in missing)
+                      + '; use a toolkit that matches this checkout')
+    return added
+
+
 def copy_link_script(ws):
     """Linux: switch/CMakeLists.txt links through builder/link-switch.sh, which the toolkit (builder/*.py
     only) lacks; take it from the checkout this file runs from."""
@@ -1452,6 +1481,8 @@ def main():
 
         key, extract = find_toolkit(args.toolkit, args.exe_dir, manifest, data, bundle)
         ws = stage_toolkit(state, data, key, extract)
+        if not IS_WIN:
+            sync_builder_scripts(ws)
         run = Runner(tools, ws)
         stage_disc(state, run, args.disc)
         disc_key = state.root.joinpath('disc.done').read_text(encoding='utf-8')
