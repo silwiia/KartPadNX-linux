@@ -24,9 +24,14 @@ mostly LLVM), and devkitPro comes from the same pinned Docker Hub layer as on Wi
 
 ## Use
 
+download the AppImage (https://github.com/silwiia/KartPadNX-linux/releases) or you can clone the repo and use the CLI tool
+instruction to use the CLI tool:
+
 ```
-aio/linux/kartpadnx-builder --check --bundle ~/KartPadNX-Builder.data --disc ~/RMCP01.wbfs
-aio/linux/kartpadnx-builder         --bundle ~/KartPadNX-Builder.data --disc ~/RMCP01.wbfs
+cd aio/linux (the folder where you find this read me)
+chmod +x kartpadnx-builder
+./kartpadnx-builder --check --bundle ~/KartPadNX-Builder.data --disc ~/RMCP01.wbfs
+./kartpadnx-builder         --bundle ~/KartPadNX-Builder.data --disc ~/RMCP01.wbfs
 ```
 
 `--check` lists what is missing. The first build takes 30 to 60 minutes. Then copy everything in
