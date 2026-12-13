@@ -32,7 +32,7 @@ upload is deleted as soon as your build ends, and your files after 24 hours.
 
 ## Option 2: build on your own PC
 
-You also need a Windows 10 or 11 PC (64-bit) with about 15 GB free and 8 GB of RAM.
+You also need a Windows 10 or 11 PC (64-bit) or linux (see #) with about 15 GB free and 8 GB of RAM.
 
 1. Download `KartPadNX-Builder.zip` from
    [Releases](https://github.com/KawaiiBunga/KartPadNX/releases), unzip it and run
@@ -41,6 +41,8 @@ You also need a Windows 10 or 11 PC (64-bit) with about 15 GB free and 8 GB of R
 2. Pick your disc image, leave **Retro Rewind** ticked if you want it, and click **Build**.
    The first build takes 30 to 60 minutes. Nothing gets installed on your PC.
 3. When it's done, copy everything in the **SD card** folder to the root of your SD card.
+
+#. for linux use the tool or appimage on aio/linux
 
 ## Playing
 
