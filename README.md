@@ -42,7 +42,7 @@ You also need a Windows 10 or 11 PC (64-bit) or linux (see #) with about 15 GB f
    The first build takes 30 to 60 minutes. Nothing gets installed on your PC.
 3. When it's done, copy everything in the **SD card** folder to the root of your SD card.
 
-#. for linux use the tool or appimage on aio/linux
+  #. for linux use the tool or appimage on aio/linux
 
 ## Playing
 
